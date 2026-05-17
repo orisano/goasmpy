@@ -101,6 +101,10 @@ Mnemonics accept `comment="..."` as a keyword to append a trailing `// comment`.
 
 Stable enough to drive production code generation, but the mnemonic set is added to on demand. If an instruction you need is missing, adding it is usually a few lines — see how existing mnemonics in the same file are defined via `_emit_instr`.
 
+## Acknowledgements
+
+Inspired by [herumi/s_xbyak](https://github.com/herumi/s_xbyak), which takes the same approach of generating assembly from Python for the Xbyak ecosystem.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
