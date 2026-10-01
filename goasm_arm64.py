@@ -1,9 +1,53 @@
 # goasm_arm64.py : DSL for generating Go Plan 9 ARM64 assembly
 
+import io
+import linecache
+import re
+import sys
+import textwrap
+import tokenize
+
 g_text = []
 
 # Auto-label counter
 _label_counter = 0
+_func_depth = 0
+_last_source_location = None
+_layout_blank_cache = {}
+_claimed_registers = set()
+
+
+def _layout_blank_lines(filename):
+    """Return blank source lines that are outside multiline expressions."""
+    cached = _layout_blank_cache.get(filename)
+    if cached is not None:
+        return cached
+    lines = linecache.getlines(filename)
+    depth_by_line = [0] * (len(lines) + 1)
+    depth = 0
+    next_line = 1
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO("".join(lines)).readline)
+        for token in tokens:
+            while next_line <= min(token.start[0], len(lines)):
+                depth_by_line[next_line] = depth
+                next_line += 1
+            if token.type == tokenize.OP:
+                if token.string in "([{":
+                    depth += 1
+                elif token.string in ")]}" and depth:
+                    depth -= 1
+    except (IndentationError, tokenize.TokenError):
+        pass
+    while next_line <= len(lines):
+        depth_by_line[next_line] = depth
+        next_line += 1
+    result = {
+        number for number, line in enumerate(lines, 1)
+        if not line.strip() and depth_by_line[number] == 0
+    }
+    _layout_blank_cache[filename] = result
+    return result
 
 
 class MemOperand:
@@ -39,6 +83,43 @@ class FPArg:
         return f"{self.name}+{self.offset}(FP)"
 
 
+def _argument_attribute(name):
+    name = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+
+
+class Args:
+    """A validated, named function argument frame."""
+
+    def __init__(self, size, **offsets):
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError("Args size must be a non-negative integer")
+        values = {}
+        seen_offsets = set()
+        for name, offset in offsets.items():
+            if not isinstance(offset, int) or isinstance(offset, bool):
+                raise TypeError(f"argument offset must be an integer: {name}")
+            if offset < 0 or offset >= size:
+                raise ValueError(f"argument offset is outside the {size}-byte frame: {name}")
+            attribute = _argument_attribute(name)
+            if attribute == "size":
+                raise ValueError("argument name is reserved: size")
+            if attribute in values:
+                raise ValueError(f"argument names collide after normalization: {name}")
+            if offset in seen_offsets:
+                raise ValueError(f"argument offsets must be unique: {offset}")
+            values[attribute] = FPArg(name, offset)
+            seen_offsets.add(offset)
+        self.size = size
+        self._values = values
+
+    def __getattr__(self, name):
+        try:
+            return self._values[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
 class Imm:
     def __init__(self, value, fmt="dec"):
         self.value = value
@@ -48,6 +129,16 @@ class Imm:
         if self.fmt == "hex":
             return f"$0x{self.value:X}"
         return f"${self.value}"
+
+
+class Raw:
+    """An operand already written in Go assembler syntax."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def __str__(self):
+        return self.text
 
 
 class ShiftedReg:
@@ -90,6 +181,84 @@ class Reg:
         return MemOperand(self, n)
 
 
+class _RegisterScope:
+    def __init__(self, values):
+        if not values:
+            raise ValueError("bindregs requires at least one register")
+        if not all(isinstance(value, Reg) for value in values):
+            raise TypeError("bindregs accepts only Reg values")
+        self.values = values
+        self.keys = tuple(value.name for value in values)
+        if len(set(self.keys)) != len(self.keys):
+            raise ValueError("registers cannot be bound more than once")
+
+    def __enter__(self):
+        conflicts = _claimed_registers.intersection(self.keys)
+        if conflicts:
+            raise ValueError(f"register already bound: {', '.join(sorted(conflicts))}")
+        _claimed_registers.update(self.keys)
+        return self.values[0] if len(self.values) == 1 else self.values
+
+    def __exit__(self, *args):
+        _claimed_registers.difference_update(self.keys)
+        return False
+
+
+def bindregs(*values):
+    """Give one or more physical registers concise, interval-local names."""
+    return _RegisterScope(values)
+
+
+class _TemporaryRegisterScope:
+    def __init__(self, values):
+        if len(values) == 1 and isinstance(values[0], int):
+            count = values[0]
+            if count <= 0:
+                raise ValueError("tempregs count must be positive")
+            self.count = count
+            self.values = None
+        else:
+            if not values or not all(isinstance(value, Reg) for value in values):
+                raise TypeError("tempregs accepts a count or physical registers")
+            if any(value.name not in _TEMP_REGISTER_NAMES for value in values):
+                raise ValueError("tempregs accepts temporary general-purpose registers only")
+            self.count = len(values)
+            self.values = values
+        self.keys = ()
+
+    def __enter__(self):
+        if self.values is None:
+            available = [
+                value for value in _TEMP_REGISTER_POOL
+                if value.name not in _claimed_registers
+            ]
+            if len(available) < self.count:
+                raise ValueError(
+                    f"requested {self.count} temporary registers; "
+                    f"only {len(available)} available"
+                )
+            self.values = tuple(available[:self.count])
+        self.keys = tuple(value.name for value in self.values)
+        if len(set(self.keys)) != len(self.keys):
+            raise ValueError("temporary registers must be unique")
+        conflicts = _claimed_registers.intersection(self.keys)
+        if conflicts:
+            raise ValueError(
+                f"temporary register already bound: {', '.join(sorted(conflicts))}"
+            )
+        _claimed_registers.update(self.keys)
+        return self.values[0] if len(self.values) == 1 else self.values
+
+    def __exit__(self, *args):
+        _claimed_registers.difference_update(self.keys)
+        return False
+
+
+def tempregs(*values):
+    """Acquire temporary GPRs and release them when the block ends."""
+    return _TemporaryRegisterScope(values)
+
+
 class Condition:
     def __init__(self, name):
         self.name = name
@@ -106,9 +275,26 @@ class Label:
             _label_counter += 1
         else:
             self._name = name
+        self._defined = False
 
     def __str__(self):
         return self._name
+
+    @classmethod
+    def auto(cls):
+        return cls()
+
+
+class Labels:
+    """Lazily-created named labels, primarily for forward references."""
+
+    def __init__(self):
+        self._labels = {}
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self._labels.setdefault(name, Label(name))
 
 
 def fmt_operand(op):
@@ -128,36 +314,106 @@ def init(*includes):
 
     Example: init("go_asm.h") emits both #include "textflag.h" and #include "go_asm.h".
     """
-    global g_text
+    global g_text, _func_depth, _last_source_location
     g_text.clear()
+    _func_depth = 0
+    _last_source_location = None
+    _claimed_registers.clear()
     g_text.append('#include "textflag.h"')
     for inc in includes:
         g_text.append(f'#include "{inc}"')
     g_text.append("")
 
 
-def emit(line):
-    g_text.append("\t" + line)
+def reset():
+    """Reset the output buffer without emitting a preamble."""
+    global _label_counter, _func_depth, _last_source_location
+    g_text.clear()
+    _label_counter = 0
+    _func_depth = 0
+    _last_source_location = None
+    _claimed_registers.clear()
 
 
-def emit_raw(line):
+def _append(line):
+    """Append output, mirroring blank lines from the generator source."""
+    global _last_source_location
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_code.co_filename == __file__:
+        frame = frame.f_back
+    if frame is not None:
+        location = (frame.f_code.co_filename, frame.f_code, frame.f_lineno)
+        previous = _last_source_location
+        if (
+            previous is not None
+            and previous[0] == location[0]
+            and previous[1] is location[1]
+            and location[2] > previous[2]
+        ):
+            layout_blanks = _layout_blank_lines(location[0])
+            blank_count = sum(
+                line in layout_blanks for line in range(previous[2] + 1, location[2])
+            )
+            g_text.extend("" for _ in range(blank_count))
+        _last_source_location = location
     g_text.append(line)
 
 
+def emit(line):
+    _append("\t" + line)
+
+
+def emit_raw(line):
+    _append(line)
+
+
 def term():
-    print("\n".join(g_text))
+    print(render(), end="")
 
 
-def comment(text):
-    g_text.append("// " + text)
+def render():
+    """Return the current assembly buffer with one trailing newline."""
+    return "\n".join(g_text) + "\n"
+
+
+def comment(text, indent=None):
+    """Emit one or more dedented comment lines."""
+    if indent is None:
+        indent = _func_depth > 0
+    prefix = "\t//" if indent else "//"
+    text = textwrap.dedent(text).strip("\n")
+    for line in text.split("\n"):
+        _append(prefix + (" " + line if line else ""))
+
+
+def generated(source):
+    """Emit the standard generated-file marker for a generator source."""
+    comment(f"Code generated from {source}; DO NOT EDIT.")
+
+
+def build_constraint(expression):
+    _append(f"//go:build {expression}")
+
+
+def include(filename):
+    _append(f'#include "{filename}"')
 
 
 def blank():
-    g_text.append("")
+    _append("")
 
 
-def L(label):
-    g_text.append(f"{label}:")
+def L(label=None):
+    """Define and return a label so the definition can bind a Python name."""
+    if label is None or isinstance(label, str):
+        label = Label(label)
+    if not isinstance(label, Label):
+        raise TypeError("L expects a Label, string, or no argument")
+    if label._defined:
+        raise ValueError(f"label already defined: {label}")
+    label._defined = True
+    _append(f"{label}:")
+    return label
 
 
 # General-purpose registers R0-R30
@@ -197,6 +453,13 @@ R30 = Reg(30, "R30")
 RSP = Reg(31, "RSP")
 ZR  = Reg(31, "ZR")
 
+_TEMP_REGISTER_POOL = (
+    R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17,
+)
+_TEMP_REGISTER_NAMES = {
+    f"R{index}" for index in range(27) if index != 18
+}
+
 # Condition codes
 EQ = Condition("EQ")
 NE = Condition("NE")
@@ -216,7 +479,9 @@ LT = Condition("LT")
 
 def _emit_instr(name, *operands, comment=None):
     parts = [fmt_operand(op) for op in operands]
-    line = name + "\t" + ", ".join(parts)
+    line = name
+    if parts:
+        line += " " + ", ".join(parts)
     if comment:
         line = line.ljust(45) + "// " + comment
     emit(line)
@@ -548,18 +813,78 @@ class LocalSym(_Sym):
         return f"{self.name}<>"
 
 
+# Names used by generators.  They describe linkage without exposing Plan 9's
+# middle-dot package prefix or (SB) pseudo-register.
+Global = GoSym
+Static = LocalSym
+
+
+NOSPLIT = "NOSPLIT"
+NOFRAME = "NOFRAME"
+RODATA = "RODATA"
+NOPTR = "NOPTR"
+
+
+def _symbol_name(symbol):
+    if isinstance(symbol, _Sym):
+        return symbol._decorated()
+    if not isinstance(symbol, str):
+        raise TypeError("symbol must be a GoSym, LocalSym, or string")
+    if symbol.startswith("·") or symbol.endswith("<>"):
+        return symbol
+    return f"·{symbol}"
+
+
+def TEXT(name, *, frame=0, args=0, flags=()):
+    """Emit a Go TEXT directive with explicit frame and argument sizes."""
+    if isinstance(args, Args):
+        args = args.size
+    if isinstance(flags, str):
+        flags = (flags,)
+    symbol = _symbol_name(name)
+    flag_text = "|".join(flags)
+    middle = f", {flag_text}" if flag_text else ""
+    _append(f"TEXT {symbol}(SB){middle}, ${frame}-{args}")
+
+
+def DATA(symbol, offset, width, value):
+    """Emit one typed DATA fragment."""
+    if not isinstance(value, int):
+        raise TypeError("DATA value must be an integer")
+    mask = (1 << (width * 8)) - 1
+    value_text = f"$0x{value & mask:0{width * 2}x}"
+    _append(f"DATA {_symbol_name(symbol)}+{offset}(SB)/{width}, {value_text}")
+
+
+def GLOBL(symbol, size, flags=(RODATA, NOPTR)):
+    """Emit a GLOBL directive."""
+    if isinstance(flags, str):
+        flags = (flags,)
+    _append(f"GLOBL {_symbol_name(symbol)}(SB), {'|'.join(flags)}, ${size}")
+
+
+def data(symbol, values, *, width=8, flags=(RODATA, NOPTR)):
+    """Declare a complete Go-visible data symbol from fixed-width integers."""
+    symbol = symbol if isinstance(symbol, _Sym) else Global(symbol)
+    values = tuple(values)
+    for index, value in enumerate(values):
+        DATA(symbol, index * width, width, value)
+    GLOBL(symbol, len(values) * width, flags)
+    return symbol
+
+
 def rodata(name, qwords):
     """Declare a file-local read-only data symbol holding consecutive 8-byte
     values, and return a LocalSym pointing to it.
 
     Each entry in `qwords` may be any Python int up to 64 bits.
     """
-    size = len(qwords) * 8
-    for i, q in enumerate(qwords):
-        v = q & 0xFFFFFFFFFFFFFFFF
-        emit_raw(f"DATA {name}<>+{i*8}(SB)/8, $0x{v:016X}")
-    emit_raw(f"GLOBL {name}<>(SB), RODATA|NOPTR, ${size}")
-    return LocalSym(name)
+    symbol = LocalSym(name)
+    values = tuple(qwords)
+    for index, value in enumerate(values):
+        DATA(symbol, index * 8, 8, value)
+    GLOBL(symbol, len(values) * 8)
+    return symbol
 
 
 # ---------------------------------------------------------------------------
@@ -739,28 +1064,39 @@ def RET(**kw):
 # ---------------------------------------------------------------------------
 
 class Func:
-    def __init__(self, name, nosplit=False, noframe=False, frame=0, args=0):
-        self.name = name
-        self.nosplit = nosplit
-        self.noframe = noframe
+    """Context manager that declares one global Go assembly function."""
+
+    def __init__(
+        self,
+        symbol,
+        *,
+        frame=0,
+        args=0,
+        flags=(),
+        nosplit=False,
+        noframe=False,
+    ):
+        self.symbol = symbol if isinstance(symbol, _Sym) else Global(symbol)
         self.frame = frame
         self.args = args
+        if isinstance(flags, str):
+            flags = (flags,)
+        self.flags = list(flags)
+        if nosplit:
+            self.flags.append(NOSPLIT)
+        if noframe:
+            self.flags.append(NOFRAME)
 
     def __enter__(self):
-        flags = []
-        if self.nosplit:
-            flags.append("NOSPLIT")
-        if self.noframe:
-            flags.append("NOFRAME")
-        flag_str = "|".join(flags)
-        if flag_str:
-            flag_str = ", " + flag_str
-        emit_raw(f"TEXT ·{self.name}(SB){flag_str}, ${self.frame}-{self.args}")
-        emit_raw("")
+        global _func_depth
+        TEXT(self.symbol, frame=self.frame, args=self.args, flags=self.flags)
+        _func_depth += 1
         return self
 
     def __exit__(self, *args):
-        emit_raw("")
+        global _func_depth
+        _func_depth -= 1
+        return False
 
 
 class StackFrame:

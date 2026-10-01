@@ -2,11 +2,11 @@
 
 A small Python DSL for generating Go's [Plan 9 assembly](https://go.dev/doc/asm) for AMD64 and ARM64.
 
-Writing Plan 9 assembly by hand for non-trivial code (SIMD kernels, branchy state machines, table-driven lookups) is error-prone and tedious. goasmpy lets you express the same code in Python with named registers, structured control flow, and ordinary loops/conditionals to emit the instruction stream — while staying a thin layer over the underlying assembler (one Python call per instruction, no hidden register allocation).
+Writing Plan 9 assembly by hand for non-trivial code (SIMD kernels, branchy state machines, table-driven lookups) is error-prone and tedious. goasmpy lets you express the same code in Python with named registers, structured operands, and small semantic helpers while keeping register choice explicit.
 
 ## Modules
 
-- `goasm_amd64` — AMD64 mnemonics (MOV*, ADD/SUB, SHL/SHR, CMOV*, TEST/CMP, LEA, jumps, ...) plus `MemOperand` / `ScaledIndex` for `offset(base)(index*scale)` addressing.
+- `goasm_amd64` — AMD64 mnemonics (scalar, SSE, AVX2, AVX-512, and mask operations), X/Y/Z/K registers, plus `MemOperand` / `ScaledIndex` for `offset(base)(index*scale)` addressing.
 - `goasm_arm64` — ARM64 mnemonics (MOV*, ADD/SUB, AND/ORR/EOR, LSL/LSR, CMP, CSEL/CSINC, LDP/STP, B/BEQ/..., ...) plus `MemOperand` / `Mem` / `ShiftedReg`.
 
 The two modules are independent — import the one for the target architecture.
@@ -30,13 +30,18 @@ A minimal AMD64 example — a function that returns `a + b`:
 # gen_add_amd64.py
 from goasm_amd64 import *
 
-init()  # emits #include "textflag.h"
+reset()
+generated("gen_add_amd64.py")
+include("textflag.h")
 
-emit_raw('TEXT ·Add(SB), NOSPLIT, $0-24')
-MOVQ(MemOperand(Reg("SP"), 8), Reg("AX"))   # a
-ADDQ(MemOperand(Reg("SP"), 16), Reg("AX"))  # + b
-MOVQ(Reg("AX"), MemOperand(Reg("SP"), 24))  # ret
-emit("RET")
+args = Args(24, a=0, b=8, ret=16)
+with Func(Global("Add"), frame=0, args=args, flags=(NOSPLIT,)):
+    with bindregs(AX) as result:
+        MOVQ(args.a, result)
+        ADDQ(args.b, result)
+        MOVQ(result, args.ret)
+        RET()
+
 term()  # prints the assembled .s text to stdout
 ```
 
@@ -62,11 +67,17 @@ Both modules expose the same generation primitives:
 | Function | Purpose |
 | --- | --- |
 | `init(*includes)` | Reset the output buffer. Always emits `#include "textflag.h"`; extra includes (e.g. `"go_asm.h"`) appended after. |
-| `emit(line)` | Append an indented line (used internally by every mnemonic). |
-| `emit_raw(line)` | Append a line with no leading tab — use for `TEXT ·Name(SB), ...` directives. |
-| `comment(text)` | Emit `// text`. |
-| `blank()` | Emit a blank line. |
-| `L(label)` | Emit a label definition. `Label("loop")` / `Label.auto()` create label objects. |
+| `reset()` | Reset the output buffer without adding a preamble; useful when preserving build tags or custom includes. |
+| `generated(source)` | Emit the standard generated-file marker. |
+| `include(filename)` | Emit an assembler include without exposing preprocessor syntax. |
+| `Func(Global(name), ...)` | Declare a function and hide Plan 9 global-symbol spelling. |
+| `Args(size, name=offset, ...)` | Declare a function signature and expose named argument operands. |
+| `Local(name, offset)` | Declare a named stack slot while hiding Plan 9 stack syntax. |
+| `bindregs(...)` / `tempregs(...)` | Bind physical registers to scoped role names or scratch registers. |
+| `data(Global(name), values)` | Declare a typed read-only global data table. |
+| `comment(text, indent=False)` | Emit a source comment. |
+| `L(label)` | Define and return a label, allowing `loop = L(labels.loop)`. |
+| `render()` | Return the generated source as a newline-terminated string. |
 | `term()` | Print the accumulated buffer to stdout. |
 
 Mnemonics accept `comment="..."` as a keyword to append a trailing `// comment`.
@@ -75,11 +86,34 @@ Mnemonics accept `comment="..."` as a keyword to append a trailing `// comment`.
 
 **AMD64**
 
-- `Reg("AX")`, `Reg("R10")`, etc. — general purpose / XMM registers.
+- `Reg("AX")`, `Reg("R10")`, etc. — registers; predefined constants cover GPRs plus X0-X31, Y0-Y31, Z0-Z31, and K0-K7.
 - `Imm(123)` — immediate; renders as `$123`.
+- `Hex(0xff)` / `Char("\\n")` / `PackedChars("\\u20")` — typed numeric, character, and packed-character immediates.
 - `MemOperand(base, offset, index=None, scale=None)` — `offset(base)` or `offset(base)(index*scale)`.
 - `ScaledIndex(reg, scale)` — sugar so `MemOperand(BASE, 0) + ScaledIndex(IDX, 4)` builds the indexed form.
-- `FPArg(offset)` — `name+offset(FP)` argument references.
+- `Args(size, name=offset, ...)` — named function arguments without exposing `FP` syntax.
+- `Global(name)` / `Static(name)` — global and file-local symbols with backend spelling fully encapsulated.
+
+Forward labels use a `Labels` namespace and become ordinary variables at the
+definition point:
+
+```python
+labels = Labels()
+JMP(labels.done)
+# ...
+done = L(labels.done)
+JNE(done)
+```
+
+Common SIMD mnemonics are regular Python callables, for example
+`VPCMPB(1, Z4, Z0, K1)` and `VMOVDQU8(Z0, K1, DI + 0)`. For an opcode that is
+newer than goasmpy's mnemonic list, `instruction("VNEWOP", src, dst)` emits it
+without waiting for a library update.
+
+`broadcast_byte(value, destination, scratch=..., seed=...)` represents the
+common scalar-load and SIMD-broadcast operation without forcing generators to
+repeat the `MOVL` / `VMOVD` / `VPBROADCASTB` sequence. Scratch and seed
+registers remain explicit.
 
 **ARM64**
 
@@ -89,13 +123,13 @@ Mnemonics accept `comment="..."` as a keyword to append a trailing `// comment`.
 - `Mem(base, index)` — `(base)(index)` indexed form.
 - `ShiftedReg(reg, "LSL", n)` — `reg<<n` style operand.
 - `Condition("EQ")`, `Condition("NE")`, ... — passed to `CSEL`/`CSINC`/etc.
-- `FPArg(offset)` — `name+offset(FP)`.
+- `FPArg(name, offset)` — `name+offset(FP)`.
 
 ## Why a thin Python DSL
 
 - **No Go toolchain extension** — the output is plain `.s` files committed alongside Go source. `go build` works unmodified.
-- **Reuse Python's control flow** — generate unrolled loops, computed jump tables, or families of similar functions without copy-pasting assembly.
-- **Stay close to the metal** — every Python call corresponds to one instruction. No virtual registers, no spilling, no peephole optimizer hiding the real instruction stream.
+- **Use Python where it adds meaning** — computed jump tables, families of functions, and named compound SIMD operations avoid copy-paste without turning ordinary instruction runs into data tables.
+- **Stay close to the metal** — physical and scratch registers remain explicit. There is no spilling or peephole optimizer hiding the resulting instruction stream.
 
 ## Status
 
